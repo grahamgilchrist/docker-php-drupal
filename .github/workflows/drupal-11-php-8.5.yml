@@ -1,0 +1,80 @@
+name: drupal-11-php-8.5
+
+# Builds, tests and publishes grahamgilchrist/php-drupal:drupal-11-php-8.5 and -dev.
+# The monthly run picks up fixes to PHP 8.5 and Debian 13. It never changes either version.
+on:
+  push:
+    branches: [master]
+    paths:
+      - drupal-11-php-8.5/**
+      - .github/workflows/drupal-11-php-8.5.yml
+  schedule:
+    - cron: "0 5 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: drupal-11-php-8.5
+
+env:
+  REPOSITORY: grahamgilchrist/php-drupal
+  NAME: drupal-11-php-8.5
+  BASE_TAG: 8.5-apache-trixie
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the official PHP image is still updated
+        run: |
+          updated="$(curl -fsS --retry 3 "https://hub.docker.com/v2/repositories/library/php/tags/$BASE_TAG" | jq -r .last_updated)"
+          age=$(( ($(date +%s) - $(date -d "$updated" +%s)) / 86400 ))
+          echo "php:$BASE_TAG was updated $age days ago"
+          if [ "$age" -gt 90 ]; then
+            echo "::error::php:$BASE_TAG has had no update for $age days. It may have been dropped: move to a newer Debian or PHP version."
+            exit 1
+          fi
+
+      - name: Build
+        run: |
+          docker build --pull --no-cache --target runtime -t "$REPOSITORY:$NAME" "$NAME"
+          docker build --target dev -t "$REPOSITORY:$NAME-dev" "$NAME"
+
+      - name: Test
+        run: ./"$NAME"/test.sh "$REPOSITORY:$NAME" "$REPOSITORY:$NAME-dev"
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Dated tags never change once published, so a second build on one day gets "-2".
+      - name: Publish
+        run: |
+          exists() {
+            local code
+            code="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPOSITORY/tags/$1")"
+            case "$code" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *) echo "::error::Docker Hub answered $code"; exit 1 ;;
+            esac
+          }
+          date="$(date -u +%Y%m%d)"
+          build="$date"
+          n=1
+          while exists "$NAME-$build"; do
+            n=$((n + 1))
+            build="$date-$n"
+          done
+          docker tag "$REPOSITORY:$NAME-dev" "$REPOSITORY:$NAME-dev-$build"
+          docker tag "$REPOSITORY:$NAME" "$REPOSITORY:$NAME-$build"
+          docker push "$REPOSITORY:$NAME-dev-$build"
+          docker push "$REPOSITORY:$NAME-dev"
+          docker push "$REPOSITORY:$NAME-$build"
+          docker push "$REPOSITORY:$NAME"
+          echo "Published \`$NAME-$build\` and \`$NAME-dev-$build\`" >> "$GITHUB_STEP_SUMMARY"
